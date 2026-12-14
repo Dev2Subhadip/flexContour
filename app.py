@@ -6,8 +6,7 @@ import copy
 import dataclasses
 import json
 import os
-import subprocess
-import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -25,9 +24,39 @@ from flexcontour.demo import write_demo
 from flexcontour.geometry import DRAWING_DEFAULTS, build_geometry
 from flexcontour.importer import read_header, read_wide_csv, suggest_time_mode
 
-ROOT = Path(__file__).parent
 st.set_page_config(page_title="flexContour", layout="wide")
 ss = st.session_state
+
+
+# --- sign-in (hosted copy) -------------------------------------------------------------
+def auth_settings():
+    """(sign-in configured?, allowed e-mail addresses). Configured in the host's secrets, never in the repo."""
+    try:
+        if "auth" not in st.secrets:
+            return False, []
+        return True, [str(e).strip().lower() for e in st.secrets.get("allowed_emails", [])]
+    except Exception:              # no secrets at all (plain local run)
+        return False, []
+
+
+AUTH_ON, ALLOWED = auth_settings()
+if AUTH_ON:
+    if not getattr(st.user, "is_logged_in", False):      # anything but a confirmed sign-in is treated as signed out
+        st.title("flexContour")
+        st.write("Sign in to continue.")
+        if st.button("Sign in", type="primary"):
+            st.login()
+        st.stop()
+    if ALLOWED and str(st.user.get("email", "")).lower() not in ALLOWED:
+        st.error("This account is not on the access list for this app.")
+        if st.button("Sign out"):
+            st.logout()
+        st.stop()
+
+# Uploaded files and exports live in a private temporary folder for this browser session only.
+if "work" not in ss:
+    ss.work = tempfile.mkdtemp(prefix="flexcontour_")
+WORK = Path(ss.work)
 if "cfg" not in ss:
     ss.cfg, ss.nonce, ss.playing, ss.job, ss.mask_n, ss.page = PL.default_cfg(), 0, False, None, 0, "Dashboard"  # noqa
 cfg = ss.cfg
@@ -78,13 +107,26 @@ def optnum(label, d, k, name, **kw):
     return d[k]
 
 
-def browse(save=False, pattern="*.csv"):
-    code = ("import tkinter as tk, tkinter.filedialog as fd; r=tk.Tk(); r.withdraw(); r.attributes('-topmost',1);"
-            f"print(fd.{'asksaveasfilename' if save else 'askopenfilename'}(filetypes=[('files','{pattern}'),('all','*.*')]))")
-    try:
-        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600).stdout.strip()
-    except Exception:
-        return ""
+def new_upload(up, tag):
+    """Save an uploaded file into the session folder once; returns its path only when it is a new upload."""
+    if up is None or ss.get("up_" + tag) == up.file_id:
+        return None
+    ss["up_" + tag] = up.file_id
+    path = WORK / Path(up.name).name
+    path.write_bytes(up.getbuffer())
+    return str(path)
+
+
+def relink(d):
+    """File references in an opened project are only ever resolved inside this session's own folder, by file
+    name. A project file is user input: it must not be able to point the server at any other path."""
+    if d and d.get("path"):
+        d["path"] = str(WORK / Path(str(d["path"]).replace("\\", "/")).name)
+
+
+def download(label, path, **kw):
+    p = Path(path)
+    st.download_button(label, p.read_bytes(), file_name=p.name, on_click="ignore", **kw)
 
 
 def reset_widgets():
@@ -236,45 +278,49 @@ def clicked_cell(event, cells):
 # --- sidebar: project ----------------------------------------------------------------
 with st.sidebar:
     st.title("flexContour")
-    st.caption("Local analysis · data stays on this PC")
+    st.caption("Hosted copy · uploads are kept only for this browser session")
+    if AUTH_ON:
+        st.caption(f"Signed in as {st.user.get('email') or st.user.get('name') or 'user'}")
+        if st.button("Sign out", width="stretch"):
+            st.logout()
     st.subheader("Recording")
-    if st.button("Browse for CSV...", width="stretch"):
-        p = browse()
-        if p:
+    awaited = cfg["source"]["path"] if cfg["source"] and not os.path.isfile(cfg["source"]["path"]) else None
+    p = new_upload(st.file_uploader("Upload recording (CSV)", type=["csv"], key="up_rec_w"), "rec")
+    if p:
+        if awaited and Path(awaited) == Path(p):   # a project was opened first and this is the recording it names
+            reset_widgets()
+        else:
             set_source(p)
-            st.rerun()
-    p_in = st.text_input("or paste a CSV path", key="src_path")
-    c1, c2 = st.columns(2)
-    if c1.button("Load", width="stretch") and p_in:
-        set_source(p_in)
         st.rerun()
-    if c2.button("Load demo", width="stretch", help="Synthetic recording: moving hotspot, missing channel R08C2, "
+    if st.button("Load demo", width="stretch", help="Synthetic recording: moving hotspot, missing channel R08C2, "
                                                     "noisy column 3 masked inactive, SOC file"):
-        dp, dq = write_demo(ROOT / "projects" / "demo")
+        dp, dq = write_demo(WORK / "demo")
         ss.cfg = cfg = PL.default_cfg()
         set_source(dp)
         cfg["mask"] = [c for c in PL.grid_cells(15, 3) if not c.endswith("C3")]
         cfg["soc"].update(path=dq, time_col="Time", soc_col="SOC_percent")
         st.rerun()
     st.subheader("Project")
-    ss.setdefault("proj_path", str(ROOT / "projects" / "project.json"))
-    pp = st.text_input("Project file (.json)", key="proj_path")
-    c1, c2 = st.columns(2)
-    if c1.button("Save project", width="stretch"):
-        cfg["log"] = list(ss.get("import_log", []))
-        PJ.save_project(cfg, pp)
-        st.success("Saved.")
-    if c2.button("Open project", width="stretch"):
-        if os.path.isfile(pp):
-            ss.cfg = cfg = PJ.load_project(pp)
+    st.download_button("Save project (download .json)",
+                       json.dumps(dict(cfg, log=list(ss.get("import_log", []))), indent=2, default=E._json_default),
+                       file_name="flexcontour_project.json", mime="application/json", on_click="ignore", width="stretch")
+    p = new_upload(st.file_uploader("Open project (.json)", type=["json"], key="up_proj_w"), "proj")
+    if p:
+        try:
+            ss.cfg = cfg = PJ.load_project(p)
+            relink(cfg["source"])
+            relink(cfg["soc"])
             reset_widgets()
             st.rerun()
-        else:
-            st.error("Project file not found.")
+        except (ValueError, KeyError, TypeError) as e:
+            st.error(f"Cannot open project: {e}")
     status, msg = PJ.check_source(cfg["source"])
+    if status == "missing":
+        msg = f"Upload the recording '{Path(cfg['source']['path'].replace(chr(92), '/')).name}' this project refers to."
     {"ok": st.success, "none": st.info, "missing": st.error, "changed": st.warning}[status](msg)
     if cfg["soc"]["path"] and not os.path.isfile(cfg["soc"]["path"]):
-        st.error(f"SOC file not found: {cfg['soc']['path']} — SOC plots and SOC columns in exports are unavailable.")
+        st.error(f"SOC file '{Path(cfg['soc']['path'].replace(chr(92), '/')).name}' is not uploaded in this session — "
+                 "upload it on the Data Processing tab; SOC plots and SOC columns in exports are unavailable.")
     if ss.get("carried"):
         st.warning(ss.carried)
 
@@ -419,7 +465,7 @@ def page_dashboard(an):
 # --- Input ---------------------------------------------------------------------------------
 def page_input(an):
     if cfg["source"] is None:
-        st.info("Load a recording from the sidebar (Browse, paste a path, or **Load demo**).")
+        st.info("Upload a recording in the sidebar, or press **Load demo**.")
         return
     imp = cfg["imp"]
     with st.expander("1 · Source file, time parsing and data checks", expanded=an is None):
@@ -696,16 +742,15 @@ def page_input(an):
             if b[3].button("Deactivate", disabled=not hit):
                 cfg["mask"] = [x for x in cells if x in act and x not in hit]
                 st.rerun()
-            mpath = st.text_input("Mask file (.json)", value=str(ROOT / "projects" / "mask.json"), key=K("maskpath"))
-            b = st.columns(2)
-            if b[0].button("Save mask", width="stretch"):
-                E.write_json(dict(flexcontour_mask=1, rows=rows, cols=cols, active=sorted(act)), mpath)
-                st.success("Mask saved.")
-            if b[1].button("Load mask", width="stretch"):
+            st.download_button("Save mask (download .json)",
+                               json.dumps(dict(flexcontour_mask=1, rows=rows, cols=cols, active=sorted(act)), indent=2),
+                               file_name="flexcontour_mask.json", mime="application/json", on_click="ignore")
+            mpath = new_upload(st.file_uploader("Load mask (.json)", type=["json"], key=K("maskup")), "mask")
+            if mpath:
                 try:
                     cfg["mask"] = [x for x in json.loads(Path(mpath).read_text())["active"] if x in cells]
                     st.rerun()
-                except (OSError, KeyError, ValueError) as e:
+                except (OSError, KeyError, ValueError, TypeError) as e:
                     st.error(f"Cannot load mask: {e}")
 
     with st.expander("5 · Pressure units"):
@@ -833,17 +878,13 @@ def page_processing(an):
 
     st.subheader("Cell SOC (optional)")
     sc = cfg["soc"]
-    c = st.columns([3, 1])
-    with c[0]:
-        txt("SOC CSV path", sc, "path", "socpath")
-    c[1].write("")
-    if c[1].button("Browse...", key=K("socbrowse")):
-        pth = browse()
-        if pth:
-            sc["path"] = pth
-            ss.nonce += 1
-            st.rerun()
+    pth = new_upload(st.file_uploader("Upload SOC file (CSV)", type=["csv"], key=K("socup")), "soc")
+    if pth:
+        sc["path"] = pth
+        ss.nonce += 1
+        st.rerun()
     if sc["path"] and os.path.isfile(sc["path"]):
+        st.caption(f"SOC file: {Path(sc['path']).name}")
         hdr = read_header(sc["path"])
         c = st.columns(6)
         with c[0]:
@@ -892,7 +933,7 @@ def page_processing(an):
             c[1].plotly_chart(soc_fig(an, src, pick, cursor_idx=cfg["view"]["idx"] if cfg["view"]["idx"] < len(soc) else None,
                                       height=350), width="stretch", key=K("socxy"))
     elif sc["path"]:
-        st.error("SOC file not found.")
+        st.error("The SOC file this project refers to is not uploaded in this session; upload it above.")
 
 
 # --- Outputs ------------------------------------------------------------------------------------
@@ -906,7 +947,8 @@ def export_progress():
         if st.button("Cancel export"):
             job.cancel.set()
     elif job.status == "done":
-        st.success(f"Saved {job.path} — {job.message}")
+        st.success(f"{Path(job.path).name} is ready — {job.message}")
+        download(f"Download {Path(job.path).name}", job.path, type="primary", key="dl_anim")
         if job.path.endswith(".mp4"):
             st.video(job.path)
         else:
@@ -921,8 +963,7 @@ def page_outputs(an):
     v = cfg["view"]
     src = v["source"]
     s = an.series(src)
-    out_dir = st.text_input("Output folder", key=init("out_dir", str(ROOT / "outputs" / Path(an.rec.path).stem)))
-    out = Path(out_dir)
+    out = WORK / "outputs" / Path(an.rec.path).stem      # session-private; files are offered as downloads below
 
     st.subheader("Time histories")
     c = st.columns([1, 1, 1, 1, 3])
@@ -1032,11 +1073,14 @@ def page_outputs(an):
             done.append("settings.json")
     except E.ExportError as e:
         st.error(f"Nothing written: {e}")
-    if done:
-        st.success(f"Written to {out}: " + ", ".join(done))
-        for f in done:
-            if f.endswith(".png"):
-                st.image(str(out / f))
+    for f in done:
+        if f.endswith(".png"):
+            st.image(str(out / f))
+    ready = sorted(p for p in out.glob("*") if p.is_file() and p.suffix in (".csv", ".png", ".json")) if out.is_dir() else []
+    if ready:
+        st.caption("Files created in this session (each reflects the settings at the time it was exported):")
+        for p in ready:
+            download(f"Download {p.name}", p, key=f"dl_{p.name}")
 
 
 def cfg_key():      # everything that feeds the analysis; the scrubber position is handled by the live fragment
