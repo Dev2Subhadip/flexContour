@@ -3,6 +3,5 @@ pandas>=2.1
 scipy>=1.11
 plotly>=5.20
 matplotlib>=3.8
-streamlit>=1.46
+streamlit[auth]>=1.46
 imageio-ffmpeg>=0.5
-pytest>=8
